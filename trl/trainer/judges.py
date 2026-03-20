@@ -25,8 +25,14 @@ from transformers.utils import is_openai_available
 from ..import_utils import is_llm_blender_available
 
 
-if is_llm_blender_available():
-    import llm_blender
+# llm_blender 在新版本 transformers 上可能因为内部依赖 (TRANSFORMERS_CACHE 等) 导致 ImportError。
+# 这里用 try/except 兜底：如果无法安全导入，就将 llm_blender 置为 None，避免在不使用 PairRMJudge 时直接崩溃。
+llm_blender = None
+try:
+    if is_llm_blender_available():
+        import llm_blender  # type: ignore[import]
+except Exception:
+    llm_blender = None
 
 if is_openai_available():
     from openai import OpenAI

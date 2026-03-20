@@ -246,6 +246,8 @@ class GRPOConfig(TrainingArguments):
     """
 
     _VALID_DICT_FIELDS = TrainingArguments._VALID_DICT_FIELDS + ["model_init_kwargs"]
+    # _base = getattr(TrainingArguments, "_VALID_DICT_FIELDS", [])
+    # _VALID_DICT_FIELDS = list(_base) + ["model_init_kwargs"]
 
     # Parameters whose default values are overridden from TrainingArguments
     learning_rate: float = field(
@@ -263,6 +265,26 @@ class GRPOConfig(TrainingArguments):
         default=True,
         metadata={
             "help": "If True, use gradient checkpointing to save memory at the expense of slower backward pass."
+        },
+    )
+
+    # ---------------- Reward VLM 相关配置 ----------------
+    reward_model_name_or_path: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Path or model id of the reward VLM (e.g., a smaller Qwen2.5-VL) used only for reward computation. "
+                "该模型默认常驻 CPU，仅在计算 reward 时临时迁移到当前 GPU 上。"
+            )
+        },
+    )
+    offload_main_model_during_reward: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "If True, temporarily offload the training model to CPU during reward computation to save GPU memory. "
+                "仅在未启用 DeepSpeed（例如 ZeRO-2 以下）时生效；在 ZeRO-3 下会自动忽略，以避免破坏参数分片。"
+            )
         },
     )
     bf16: Optional[bool] = field(
@@ -458,6 +480,90 @@ class GRPOConfig(TrainingArguments):
     vllm_server_port: int = field(
         default=8000,
         metadata={"help": "Port of the vLLM server to connect to. Ignored if vllm_server_base_url is provided."},
+    )
+    vllm_server_auto_start: bool = field(
+        default=False,
+        metadata={
+            "help": "Whether to auto-start a TRL vLLM server when `use_vllm=True` and `vllm_mode='server'`. "
+            "If enabled, only the main process will launch the server and other processes will connect to it. "
+            "This is useful for multi-node training to avoid manual `trl vllm-serve`."
+        },
+    )
+    vllm_server_public_host: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Publicly reachable host/IP to build the vLLM server base_url for other nodes when "
+            "`vllm_server_auto_start=True`. If None, will try to infer from `MASTER_ADDR` or local hostname."
+        },
+    )
+    vllm_server_launch_cuda_visible_devices: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "If set and `vllm_server_auto_start=True`, will set CUDA_VISIBLE_DEVICES for the vLLM server "
+            "process (e.g. '4,5,6,7'). Useful to reserve separate GPUs for generation."
+        },
+    )
+    vllm_server_tensor_parallel_size: int = field(
+        default=1,
+        metadata={
+            "help": "Tensor parallel size for the auto-started vLLM server. Only used when "
+            "`vllm_server_auto_start=True`."
+        },
+    )
+    vllm_server_data_parallel_size: int = field(
+        default=1,
+        metadata={
+            "help": "Data parallel size for the auto-started vLLM server (within the server process). Only used when "
+            "`vllm_server_auto_start=True`."
+        },
+    )
+    vllm_server_gpu_memory_utilization: float = field(
+        default=0.9,
+        metadata={
+            "help": "GPU memory utilization for the auto-started vLLM server. Only used when "
+            "`vllm_server_auto_start=True`."
+        },
+    )
+    vllm_server_max_model_len: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": "max_model_len for the auto-started vLLM server. If None, vLLM will use the model's context "
+            "size. Only used when `vllm_server_auto_start=True`."
+        },
+    )
+    vllm_server_enforce_eager: bool = field(
+        default=False,
+        metadata={
+            "help": "Whether to enforce eager execution for the auto-started vLLM server. This can improve stability "
+            "in some environments/versions at the cost of throughput. Only used when `vllm_server_auto_start=True`."
+        },
+    )
+    vllm_server_trust_remote_code: bool = field(
+        default=False,
+        metadata={
+            "help": "Pass --trust_remote_code to the auto-started vLLM server. Required for some custom model "
+            "repositories. Only used when `vllm_server_auto_start=True`."
+        },
+    )
+    vllm_weight_update_group_port: int = field(
+        default=51216,
+        metadata={
+            "help": "Port used by the trainer (client) to form the weight update group with the vLLM server workers. "
+            "Only relevant for `use_vllm=True`."
+        },
+    )
+    debug_rollout_print_samples: int = field(
+        default=0,
+        metadata={
+            "help": "Debug printing: when >0, the main process will print a few rollout samples (prompt/completion) "
+            "and reward model outputs to help verify inference/reward is working. 0 disables."
+        },
+    )
+    debug_rollout_print_every: int = field(
+        default=50,
+        metadata={
+            "help": "Debug printing frequency in steps. Only used when debug_rollout_print_samples > 0."
+        },
     )
     vllm_server_timeout: float = field(
         default=240.0,

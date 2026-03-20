@@ -143,3 +143,41 @@ checklink/cookies.txt
 nbs/wandb/
 examples/notebooks/wandb/
 wandb/
+# === Custom: exclude large files and data ===
+*.parquet
+*.tar
+*.tar.gz
+*.tar.bz2
+*.tar.xz
+*.zip
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.jsonl
+*.json.gz
+*.arrow
+*.h5
+*.hdf5
+*.onnx
+*.npy
+*.npz
+nohup.out
+
+# 数据和模型目录
+Draft_data/
+Math-VR-RL/
+multimodal-open-r1-8k-verified/
+ori_data/
+grpo-Qwen2.5-VL-3B-Instruct/
+trainer_output/
+=0.46.1
+=4.56.1
+
+# 图片
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.gif

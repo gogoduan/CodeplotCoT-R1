@@ -38,8 +38,18 @@ if is_vllm_available():
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
     from vllm.distributed.utils import StatelessProcessGroup
 
+    # 在部分环境中 is_vllm_ascend_available() 可能返回 True，但实际上并没有安装 vllm_ascend。
+    # 这里用 try/except 兜底，缺少 vllm_ascend 时继续使用默认的 PyNcclCommunicator（CUDA/NCCL）。
     if is_vllm_ascend_available():
-        from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator as PyNcclCommunicator
+        try:
+            from vllm_ascend.distributed.device_communicators.pyhccl import (  # type: ignore[import]
+                PyHcclCommunicator as PyNcclCommunicator,
+            )
+        except ImportError:
+            print(
+                "vllm_ascend is reported as available but cannot be imported. "
+                "Falling back to default NCCL communicator."
+            )
 
 
 logger = logging.getLogger(__name__)
@@ -174,7 +184,7 @@ class VLLMClient:
     def generate(
         self,
         prompts: list[str],
-        images: Optional[list] = None,
+        images: Optional[list[Optional[list]]] = None,
         n: int = 1,
         repetition_penalty: float = 1.0,
         temperature: float = 1.0,
@@ -192,8 +202,8 @@ class VLLMClient:
         Args:
             prompts (`list[str]`):
                 List of text prompts for which the model will generate completions.
-            images (`list[PIL.Image]`, *optional*):
-                List of PIL Images to send along with the prompts.
+            images (`list[list[PIL.Image]]`, *optional*):
+                List of lists of PIL Images to send along with the prompts. Each prompt can have multiple images.
             n (`int`, *optional*, defaults to `1`):
                 Number of completions to generate for each prompt.
             repetition_penalty (`float`, *optional*, defaults to `1.0`):
@@ -232,18 +242,29 @@ class VLLMClient:
 
         def pil_to_base64(image):
             buffer = BytesIO()
-            image.save(buffer, format="PNG")
+            if image.mode in ("RGBA", "LA", "P"):
+                image = image.convert("RGB")
+            image.save(buffer, format="JPEG", quality=85)
             img_bytes = buffer.getvalue()
             return base64.b64encode(img_bytes).decode("utf-8")
 
-        # Convert PIL images to base64 strings
-        images = [pil_to_base64(img) for img in images] if images else None
+        # Convert lists of PIL images to lists of base64 strings.
+        # Keep alignment with `prompts`: `images` is a list of lists.
+        if images:
+            processed_images = []
+            for img_list in images:
+                if img_list is not None and len(img_list) > 0:
+                    processed_images.append([pil_to_base64(img) for img in img_list if img is not None])
+                else:
+                    processed_images.append(None)
+        else:
+            processed_images = None
 
         response = self.session.post(
             url,
             json={
                 "prompts": prompts,
-                "images": images,
+                "images": processed_images,
                 "n": n,
                 "repetition_penalty": repetition_penalty,
                 "temperature": temperature,
@@ -297,12 +318,14 @@ class VLLMClient:
         else:
             client_device_uuid = str(torch.cuda.get_device_properties(device).uuid)
 
-        # Set the weight update group's host to "0.0.0.0" so that
-        # clients from different IPs can send updated weights
+        # IMPORTANT (multi-node):
+        # The server side uses this `host` to create the TCPStore/StatelessProcessGroup master endpoint.
+        # Using "0.0.0.0" works as a bind address locally, but remote nodes cannot connect to "0.0.0.0".
+        # Therefore, we send the resolved server host (derived from base_url) so all nodes can connect.
         response = self.session.post(
             url,
             json={
-                "host": "0.0.0.0",
+                "host": self.host,
                 "port": self.group_port,
                 "world_size": world_size,
                 "client_device_uuid": client_device_uuid,

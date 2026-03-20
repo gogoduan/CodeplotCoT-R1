@@ -42,9 +42,13 @@ from transformers import (
     PreTrainedTokenizerBase,
     ProcessorMixin,
     TrainerCallback,
-    is_trackio_available,
     is_wandb_available,
 )
+try:
+    from transformers import is_trackio_available
+except ImportError:  # older transformers versions without TrackIO integration
+    def is_trackio_available() -> bool:
+        return False
 from transformers.trainer_utils import seed_worker
 from transformers.utils import is_datasets_available, is_peft_available, is_rich_available
 

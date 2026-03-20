@@ -16,6 +16,7 @@ import argparse
 import base64
 import logging
 import os
+import traceback
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -331,32 +332,55 @@ class ScriptArguments:
 def llm_worker(
     script_args: ScriptArguments, data_parallel_rank: int, master_port: int, connection: Connection
 ) -> None:
-    # Set required environment variables for DP to work with vLLM
-    os.environ["VLLM_DP_RANK"] = str(data_parallel_rank)
-    os.environ["VLLM_DP_RANK_LOCAL"] = str(data_parallel_rank)
-    os.environ["VLLM_DP_SIZE"] = str(script_args.data_parallel_size)
-    os.environ["VLLM_DP_MASTER_PORT"] = str(master_port)
+    # Set required environment variables for DP to work with vLLM.
+    #
+    # IMPORTANT:
+    # When data_parallel_size == 1, enabling vLLM DP rendezvous can still trigger a TCPStore
+    # initialization path inside vLLM that may hang/time out in some versions/environments.
+    # For the common case here (server-side TP only, DP=1), we explicitly do NOT set DP env vars.
+    if script_args.data_parallel_size > 1:
+        os.environ["VLLM_DP_RANK"] = str(data_parallel_rank)
+        os.environ["VLLM_DP_RANK_LOCAL"] = str(data_parallel_rank)
+        os.environ["VLLM_DP_SIZE"] = str(script_args.data_parallel_size)
+        # vLLM DP also supports VLLM_DP_MASTER_IP; if unset it defaults to 127.0.0.1.
+        os.environ["VLLM_DP_MASTER_PORT"] = str(master_port)
+    else:
+        # Best-effort cleanup in case the parent environment already set them.
+        for k in ["VLLM_DP_RANK", "VLLM_DP_RANK_LOCAL", "VLLM_DP_SIZE", "VLLM_DP_MASTER_IP", "VLLM_DP_MASTER_PORT"]:
+            os.environ.pop(k, None)
 
-    llm = LLM(
-        model=script_args.model,
-        revision=script_args.revision,
-        tensor_parallel_size=script_args.tensor_parallel_size,
-        gpu_memory_utilization=script_args.gpu_memory_utilization,
-        enforce_eager=script_args.enforce_eager,
-        dtype=script_args.dtype,
-        # Automatic Prefix Caching caches the KV cache of existing queries, so that a new query can
-        # directly reuse the KV cache if it shares the same prefix with one of the existing queries.
-        # This is particularly useful here because we generate completions from the same prompts.
-        enable_prefix_caching=script_args.enable_prefix_caching,
-        kv_cache_dtype=script_args.kv_cache_dtype,
-        max_model_len=script_args.max_model_len,
-        worker_extension_cls="trl.scripts.vllm_serve.WeightSyncWorkerExtension",
-        trust_remote_code=script_args.trust_remote_code,
-        model_impl=script_args.vllm_model_impl,
-    )
-
-    # Send ready signal to parent process
-    connection.send({"status": "ready"})
+    try:
+        llm = LLM(
+            model=script_args.model,
+            revision=script_args.revision,
+            tensor_parallel_size=script_args.tensor_parallel_size,
+            gpu_memory_utilization=script_args.gpu_memory_utilization,
+            enforce_eager=script_args.enforce_eager,
+            dtype=script_args.dtype,
+            # Automatic Prefix Caching caches the KV cache of existing queries, so that a new query can
+            # directly reuse the KV cache if it shares the same prefix with one of the existing queries.
+            # This is particularly useful here because we generate completions from the same prompts.
+            enable_prefix_caching=script_args.enable_prefix_caching,
+            kv_cache_dtype=script_args.kv_cache_dtype,
+            max_model_len=script_args.max_model_len,
+            worker_extension_cls="trl.scripts.vllm_serve.WeightSyncWorkerExtension",
+            trust_remote_code=script_args.trust_remote_code,
+            model_impl=script_args.vllm_model_impl,
+        )
+    except Exception as exc:
+        # Propagate worker startup failure to the parent process so it can surface the real root cause.
+        connection.send(
+            {
+                "status": "error",
+                "rank": data_parallel_rank,
+                "error": repr(exc),
+                "traceback": traceback.format_exc(),
+            }
+        )
+        raise
+    else:
+        # Send ready signal to parent process
+        connection.send({"status": "ready"})
 
     while True:
         # Wait for commands from the parent process
@@ -429,7 +453,8 @@ def main(script_args: ScriptArguments):
         raise ImportError("vLLM is required to run the vLLM serve script. Please install it using `pip install vllm`.")
 
     # Spawn dp workers, and setup pipes for communication
-    master_port = get_open_port()
+    # Only needed when DP>1; for DP=1 we avoid DP rendezvous entirely.
+    master_port = get_open_port() if script_args.data_parallel_size > 1 else 0
     connections = []
     processes = []
     for data_parallel_rank in range(script_args.data_parallel_size):
@@ -446,8 +471,16 @@ def main(script_args: ScriptArguments):
         while len(ready_connections) < script_args.data_parallel_size:
             for connection in connections:
                 msg = connection.recv()
-                if isinstance(msg, dict) and msg.get("status") == "ready":
-                    ready_connections.add(connection)
+                if isinstance(msg, dict):
+                    if msg.get("status") == "ready":
+                        ready_connections.add(connection)
+                    elif msg.get("status") == "error":
+                        raise RuntimeError(
+                            "vLLM worker failed to initialize.\n"
+                            f"rank={msg.get('rank')}\n"
+                            f"error={msg.get('error')}\n"
+                            f"traceback:\n{msg.get('traceback')}"
+                        )
 
         yield
 
@@ -487,7 +520,8 @@ def main(script_args: ScriptArguments):
 
     class GenerateRequest(BaseModel):
         prompts: list[str]
-        images: Optional[list[str]] = None
+        # 【修改点1】：允许每个 prompt 接收一个图片列表（装满 base64 string）
+        images: Optional[list[Optional[list[str]]]] = None
         n: int = 1
         repetition_penalty: float = 1.0
         temperature: float = 1.0
@@ -506,63 +540,20 @@ def main(script_args: ScriptArguments):
 
     @app.post("/generate/", response_model=GenerateResponse)
     async def generate(request: GenerateRequest):
-        """
-        Generates completions for the provided prompts.
-
-        Args:
-            request (`GenerateRequest`):
-                - `prompts` (list of `str`): A list of prompts (text strings) for the model to generate completions.
-                - `images` (list of `str`, *optional*, default to `None`): A list of base64 encoded images to process
-                  along with prompts.
-                - `n` (`int`, *optional*, defaults to `1`): Number of completions to generate for each prompt.
-                - `repetition_penalty` (`float`, *optional*, defaults to `1.0`): Repetition penalty to apply during
-                  generation.
-                - `temperature` (`float`, *optional*, defaults to `1.0`): Temperature for sampling. Higher values lead
-                  to more random outputs.
-                - `top_p` (`float`, *optional*, defaults to `1.0`): Top-p (nucleus) sampling parameter. It controls the
-                  diversity of the generated text.
-                - `top_k` (`int`, *optional*, defaults to `-1`): Top-k sampling parameter. If set to `-1`, it disables
-                  top-k sampling.
-                - `min_p` (`float`, *optional*, defaults to `0.0`): Minimum probability threshold for sampling.
-                - `max_tokens` (`int`, *optional*, defaults to `16`): Maximum number of tokens to generate for each
-                  completion.
-                - `truncate_prompt_tokens` (`int`, *optional*): If set to `-1`, will use the truncation size supported
-                  by the model. If set to an integer k, will use only the last k tokens from the prompt (i.e., left
-                  truncation). If set to `None`, truncation is disabled.
-                - `guided_decoding_regex` (`str`, *optional*): A regex pattern for guided decoding. If provided, the
-                  model will only generate tokens that match this regex pattern.
-                - `generation_kwargs` (`dict`, *optional*): Additional generation parameters to pass to the vLLM
-                  `SamplingParams`. This can include parameters like `seed`, `frequency_penalty`, etc. If it contains
-                  keys that conflict with the other parameters, they will override them.
-
-        Returns:
-            `GenerateResponse`:
-                - `prompt_ids` (list of list of `int`): A list of lists of token IDs for each input prompt.
-                - `completion_ids` (list of list of `int`): A list of lists of token IDs for each generated completion.
-                - `logprobs` (list of list of `float`): A list of lists of log probabilities for each token in the
-                  generated completions.
-
-        Example request:
-        ```json
-        {"prompts": ["Hello world", "What is AI?"]}
-        ```
-
-        Example response:
-        ```json
-        {
-          "prompt_ids": [[101, 102], [201, 202]],
-          "completion_ids": [[103, 104, 105], [203, 204, 205]],
-          "logprobs": [[-0.1, -0.2, -0.3], [-0.4, -0.5, -0.6]]
-        }
-        ```
-        """
+        # ... (注释省略) ...
         request.images = request.images or [None] * len(request.prompts)
 
         prompts = []
-        for prompt, image in zip(request.prompts, request.images):
+        for prompt, image_list in zip(request.prompts, request.images):
             row = {"prompt": prompt}
-            if image is not None:
-                row["multi_modal_data"] = {"image": Image.open(BytesIO(base64.b64decode(image)))}
+            # 【修改点2】：解析图片列表，支持单图或多图传给 vLLM 的 multi_modal_data
+            if image_list is not None and len(image_list) > 0:
+                loaded_imgs = [Image.open(BytesIO(base64.b64decode(img))) for img in image_list if img is not None]
+                if len(loaded_imgs) == 1:
+                    row["multi_modal_data"] = {"image": loaded_imgs[0]}
+                elif len(loaded_imgs) > 1:
+                    # vLLM 支持传一个 List[Image] 给 Qwen2-VL 等模型
+                    row["multi_modal_data"] = {"image": loaded_imgs}
             prompts.append(row)
 
         # Guided decoding, if enabled
@@ -570,6 +561,8 @@ def main(script_args: ScriptArguments):
             guided_decoding = GuidedDecodingParams(regex=request.guided_decoding_regex)
         else:
             guided_decoding = None
+        
+        # ... 以下代码保持原样 (generation_kwargs, sampling_params...) ...
 
         generation_kwargs = {
             "n": request.n,
@@ -715,3 +708,6 @@ if __name__ == "__main__":
     parser = make_parser()
     (script_args,) = parser.parse_args_and_config()
     main(script_args)
+
+
+

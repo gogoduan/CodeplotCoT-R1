@@ -66,11 +66,13 @@ accelerate launch \
 
 """
 
+import io
 import os
+import sys
 
 import torch
 from datasets import load_dataset
-
+from PIL import Image
 from trl import (
     GRPOConfig,
     GRPOTrainer,
@@ -82,6 +84,30 @@ from trl import (
     get_quantization_config,
 )
 from trl.rewards import accuracy_reward, think_format_reward
+
+
+class _TruncatingStdout(io.TextIOBase):
+    """Wraps sys.stdout to truncate any single write() call exceeding max_chars.
+    Prevents base64 image data from third-party libs flooding the terminal."""
+    def __init__(self, stream, max_chars=2_000):
+        self._stream = stream
+        self._max = max_chars
+
+    def write(self, s):
+        if len(s) > self._max:
+            s = s[: self._max] + f"... [TRUNCATED, original {len(s)} chars]\n"
+        return self._stream.write(s)
+
+    def flush(self):
+        return self._stream.flush()
+
+    def fileno(self):
+        return self._stream.fileno()
+
+    def isatty(self):
+        return self._stream.isatty()
+
+sys.stdout = _TruncatingStdout(sys.stdout)
 
 
 # Enable logging in a Hugging Face Space
@@ -109,42 +135,81 @@ if __name__ == "__main__":
     ################
     # Dataset
     ################
-    dataset = load_dataset("lmms-lab/multimodal-open-r1-8k-verified", split="train")
-    dataset = dataset.train_test_split(test_size=100, seed=42)
+    dataset = load_dataset("/mnt/dolphinfs/ssd_pool/docker/user/hadoop-nlp-sh02/native_mm/duanchengqi/Math-Code/trl/ori_data", split="train")
+    # dataset = dataset.train_test_split(test_size=100, seed=42)
 
-    SYSTEM_PROMPT = (
-        "A conversation between user and assistant. The user asks a question, and the assistant solves it. The "
-        "assistant first thinks about the reasoning process in the mind and then provides the user with the answer. "
-        "The reasoning process and answer are enclosed within <think></think> tags, i.e., <think>\nThis is my "
-        "reasoning.\n</think>\nThis is my answer."
+    # def make_conversation(example):
+    #     prompt = [
+    #         {"role": "user", "content": {"type": "text", "text": example["problem"]}},
+    #     ]
+    #     images = [Image.open(image).convert("RGB") for image in example["image"]]
+    #     for i, image in enumerate(images):
+    #         if image.size[0] > 512:
+    #             images[i] = image.resize((512, 512))
+    #         if image.size[0] < 224:
+    #             images[i] = image.resize((224, 224))
+
+    #     return {"prompt": prompt, "images": images, "solution": example["solution"]}
+
+    # dataset = dataset.map(make_conversation)
+
+    def make_conversation_batched(examples):
+        prompts = []
+        all_images = []
+        solutions = []
+        
+        # examples 是一个包含多个样本的字典的列表
+        for i in range(len(examples["problem"])):
+            prompt = [
+                {"role": "user", "content": {"type": "text", "text": examples["problem"][i]}},
+            ]
+            prompts.append(prompt)
+            solutions.append(examples["solution"][i])
+            
+            # 处理当前样本的图片
+            img_paths = examples["image"][i]
+            # 保证 features 对齐：images 字段要么是 "None"，要么是非空的 PIL.Image 列表。
+            # 如果返回空列表 []，datasets 会推断成 List(null)，与其他 shard 的 List(Image) 对不上。
+            if img_paths is None or len(img_paths) == 0:
+                all_images.append(None)
+                continue
+
+            processed_images = []
+            for img_path in img_paths:
+                try:
+                    img = Image.open(img_path).convert("RGB")
+                except Exception:
+                    # 跳过损坏/路径错误的图片，避免整个 map 失败
+                    continue
+
+                if img.size[0] > 512:
+                    processed_images.append(img.resize((512, 512)))
+                elif img.size[0] < 224:
+                    processed_images.append(img.resize((224, 224)))
+                else:
+                    processed_images.append(img)
+
+            all_images.append(processed_images if len(processed_images) > 0 else None)
+
+        return {"prompt": prompts, "images": all_images, "solution": solutions}
+
+    dataset = dataset.map(
+        make_conversation_batched,
+        batched=True,
+        batch_size=100,      # 每次处理 100 条
+        num_proc=16          # 多进程
     )
 
-    def make_conversation(example):
-        prompt = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": example["problem"]},
-        ]
-        return {"prompt": prompt}
-
-    dataset = dataset.map(make_conversation)
+    # import pdb; pdb.set_trace()
 
     # Filter have big images
-    def filter_big_images(example):
-        image = example["image"]
-        return image.size[0] < 512 and image.size[1] < 512
+    # def filter_big_images(example):
+    #     image = example["image"]
+    #     return image.size[0] < 512 and image.size[1] < 512
 
-    dataset = dataset.filter(filter_big_images)
+    # dataset = dataset.filter(filter_big_images)
 
-    def convert_to_rgb(example):
-        image = example["image"]
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-        example["image"] = image
-        return example
-
-    dataset = dataset.map(convert_to_rgb)
-
-    train_dataset = dataset["train"]
+    train_dataset = dataset
     eval_dataset = dataset["test"] if training_args.eval_strategy != "no" else None
 
     ################
