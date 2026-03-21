@@ -1,4 +1,4 @@
-export MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
+/export MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
 export MASTER_PORT="${MASTER_PORT:-29501}"
 
 # 如果你遇到卡在 "Initializing TorchBackend ... nccl" 很久，可以临时打开这些 debug/规避开关：

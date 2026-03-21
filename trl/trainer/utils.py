@@ -1901,6 +1901,8 @@ def split_pixel_values_by_grid(batch: dict[str, torch.Tensor]) -> dict[str, Unio
     """
     if "image_grid_thw" not in batch or "pixel_values" not in batch or "num_images" not in batch:
         return batch
+    if batch["image_grid_thw"] is None or batch["pixel_values"] is None:
+        return batch
 
     lengths = batch["image_grid_thw"].prod(-1).tolist()  # [num_images]
     pixel_values = batch["pixel_values"]  # [total, feature_dim]

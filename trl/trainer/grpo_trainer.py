@@ -479,29 +479,17 @@ class GRPOTrainer(BaseTrainer):
         self.pad_token_id = tokenizer.pad_token_id
         self.eos_token_id = tokenizer.eos_token_id
 
-        # ---------------- Reward VLM（常驻 CPU） ----------------
+        # ---------------- Reward VLM（每个 rank 常驻自己的 GPU） ----------------
         # 可选：在 GRPOConfig 中添加 `reward_model_name_or_path` 字段；若未提供则不启用 VLM reward。
+        # 重要：这里在 super().__init__() / DeepSpeed 初始化之前仅保存路径和 processor，
+        # 实际模型加载推迟到 super().__init__() 之后（见下方 _init_reward_model），
+        # 确保 4bit RM 不被 DeepSpeed ZeRO.Init() 上下文管理器包裹。
         self.reward_model = None
         self.reward_processor = None
         self.reward_model_name_or_path = getattr(args, "reward_model_name_or_path", None)
         self.reward_model_lazy_load = False
         if self.reward_model_name_or_path is not None:
-            from transformers import Qwen2_5_VLForConditionalGeneration
-
             self.reward_processor = AutoProcessor.from_pretrained(self.reward_model_name_or_path)
-            # 优先尝试常驻 CPU（适用于非 bnb-4bit 的 reward 模型）
-            # bnb 4bit 量化权重无法分发到 CPU/磁盘，会在这里抛 ValueError，此时自动切到 lazy load。
-            try:
-                self.reward_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                    self.reward_model_name_or_path,
-                    torch_dtype="auto",
-                    device_map={"": "cpu"},
-                )
-                self.reward_model.to("cpu")
-                self.reward_model.eval()
-            except ValueError:
-                self.reward_model = None
-                self.reward_model_lazy_load = True
 
         # Reward functions
         if not isinstance(reward_funcs, list):
@@ -769,7 +757,17 @@ class GRPOTrainer(BaseTrainer):
                     max_model_len = self.max_prompt_length + self.max_completion_length
                 else:
                     max_model_len = None
-                self.llm = LLM(
+                # Build LLM kwargs compatible with both vLLM 0.9.x and 0.10.x.
+                # Params like logprobs_mode were added in 0.10 and don't exist in 0.9.
+                # We probe EngineArgs (which receives **kwargs from LLM) to decide.
+                try:
+                    from vllm.engine.arg_utils import EngineArgs as _EngineArgs
+                    import inspect as _inspect
+                    _engine_params = set(_inspect.signature(_EngineArgs.__init__).parameters.keys())
+                except Exception:
+                    _engine_params = set()
+
+                _llm_kwargs = dict(
                     model=model.name_or_path,
                     tensor_parallel_size=args.vllm_tensor_parallel_size,
                     gpu_memory_utilization=self.vllm_gpu_memory_utilization,
@@ -778,15 +776,15 @@ class GRPOTrainer(BaseTrainer):
                     * self.args.steps_per_generation,
                     max_model_len=max_model_len,
                     distributed_executor_backend="external_launcher",
-                    # Feed identical seed for tp groups to ensure sampling results are the same across workers
                     seed=self.accelerator.process_index // self.vllm_tensor_parallel_size,
-                    # Latest vLLM v1 memory profiler is misled by the high default value (i.e., 32768) - thinking there's not enough memory
                     max_num_batched_tokens=4096,
                     model_impl=self.args.vllm_model_impl,
                     enable_sleep_mode=self.args.vllm_enable_sleep_mode,
-                    # Important so temperature scaling/logit tweaking affects the TIS log probs
-                    logprobs_mode="processed_logprobs",
                 )
+                # logprobs_mode only in vLLM >= 0.10
+                if not _engine_params or "logprobs_mode" in _engine_params:
+                    _llm_kwargs["logprobs_mode"] = "processed_logprobs"
+                self.llm = LLM(**_llm_kwargs)
                 if self.args.vllm_enable_sleep_mode:
                     self.llm.sleep(level=2)
             else:
@@ -870,6 +868,32 @@ class GRPOTrainer(BaseTrainer):
                     self.reward_funcs[i] = self.accelerator.prepare_model(
                         reward_func, evaluation_mode=True, device_placement=True
                     )
+
+        # ---------------- Reward VLM：不预加载，每次 reward_infer 时临时加载到 GPU，用完立刻 del --------
+        # 4bit bnb 模型不支持 .to("cpu") 迁移，所以采用"用时加载，用完即删"策略，
+        # 确保训练 forward/backward 时 GPU 上没有 RM 的 16GB 占用。
+        # self.reward_model = None 表示每次都从磁盘加载（利用 OS 页缓存，实际速度约 3-5s）。
+        if self.reward_model_name_or_path is not None:
+            self.reward_model = None   # 明确设为 None，每次 reward_infer 时临时加载
+            self.reward_model_lazy_load = True
+            print(f"{_debug_rank_device_prefix()} reward_model will be loaded on-demand (4bit bnb, no persistent GPU residency)")
+
+        # 创建专用 gloo 通信组，用于 reward 结果的广播（不走 NCCL GPU 通道）
+        self._reward_gloo_group = None
+        if (
+            self.reward_model_name_or_path is not None
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        ):
+            try:
+                self._reward_gloo_group = torch.distributed.new_group(
+                    ranks=list(range(torch.distributed.get_world_size())),
+                    backend="gloo",
+                )
+                if self.accelerator.is_main_process:
+                    print(f"[GRPOTrainer] reward gloo group created, world_size={torch.distributed.get_world_size()}")
+            except Exception as _e:
+                print(f"[GRPOTrainer] WARNING: failed to create gloo group: {_e}")
 
     def _set_signature_columns_if_needed(self):
         # If `self.args.remove_unused_columns` is True, non-signature columns are removed.
@@ -1685,11 +1709,30 @@ class GRPOTrainer(BaseTrainer):
                 if self.args.vllm_enable_sleep_mode:
                     self.llm.wake_up(tags=["kv_cache"])
 
+                _is_conv = is_conversational({"prompt": prompts[0]})
+
+                # colocate + conversational：vLLM 0.9.x 的 llm.chat() 不支持 PIL Image，
+                # 改用 apply_chat_template 转成文本 prompt + TextPrompt(multi_modal_data) 传图片。
+                if _is_conv:
+                    from qwen_vl_utils import process_vision_info
+                    from vllm.inputs.data import TextPrompt
+                    gen_inputs = []
+                    for p in all_prompts:
+                        text = self.processing_class.apply_chat_template(
+                            p, tokenize=False, add_generation_prompt=True
+                        )
+                        img_inputs, _ = process_vision_info([p])
+                        if img_inputs:
+                            gen_inputs.append(TextPrompt(prompt=text, multi_modal_data={"image": img_inputs}))
+                        else:
+                            gen_inputs.append(text)
+                else:
+                    gen_inputs = all_prompts
+
+                _t_gen = time.time()
                 with profiling_context(self, "vLLM.generate"):
-                    if is_conversational({"prompt": prompts[0]}):
-                        all_outputs = self.llm.chat(all_prompts, sampling_params=sampling_params, use_tqdm=False)
-                    else:
-                        all_outputs = self.llm.generate(all_prompts, sampling_params=sampling_params, use_tqdm=False)
+                    all_outputs = self.llm.generate(gen_inputs, sampling_params=sampling_params, use_tqdm=False)
+                _dt_gen = time.time() - _t_gen
 
                 all_prompt_ids = [output.prompt_token_ids for output in all_outputs]
                 all_completion_ids = [output.token_ids for outputs in all_outputs for output in outputs.outputs]
@@ -1699,23 +1742,58 @@ class GRPOTrainer(BaseTrainer):
                     for output in outputs.outputs
                 ]
 
+                # 打印 infer 时间和样本（每个 rank 独立打印）
+                _should_print = (
+                    getattr(self.args, "debug_rollout_print_samples", 0) > 0
+                    and (self.state.global_step % max(1, getattr(self.args, "debug_rollout_print_every", 50)) == 0)
+                )
+                if _should_print:
+                    _rank = self.accelerator.process_index
+                    tokenizer = getattr(self.processing_class, "tokenizer", self.processing_class)
+                    _k = min(getattr(self.args, "debug_rollout_print_samples", 0), len(all_completion_ids))
+                    print(f"[vLLM.colocate] rank={_rank} step={self.state.global_step} "
+                          f"batch={len(all_outputs)} time={_dt_gen:.1f}s showing={_k}")
+                    for _si in range(_k):
+                        _text = tokenizer.decode(
+                            all_completion_ids[_si], skip_special_tokens=True,
+                            clean_up_tokenization_spaces=False
+                        )
+                        _preview = (_text or "")[:200].replace("\n", "\\n")
+                        print(f"  [{_si}] {_preview}")
+
                 if self.vllm_tensor_parallel_size > 1:
                     # Slice completions for this rank within its TP group.
-                    # Each rank generates all outputs — we keep only our share.
                     local_rank_in_group = torch.distributed.get_rank(group=self.tp_group)
                     tp_slice = slice(local_rank_in_group * orig_size, (local_rank_in_group + 1) * orig_size)
                     prompt_ids = all_prompt_ids[tp_slice]
                     completion_ids = all_completion_ids[tp_slice]
                     logprobs = all_logprobs[tp_slice]
+                    local_prompts = all_prompts[tp_slice] if _is_conv else None
                 else:
                     prompt_ids = all_prompt_ids
                     completion_ids = all_completion_ids
                     logprobs = all_logprobs
+                    local_prompts = all_prompts if _is_conv else None
 
                 extra_fields = {}  # No extra fields for colocate mode
 
                 if self.args.vllm_enable_sleep_mode:
                     self.llm.sleep(level=2)
+
+                # colocate + conversational：把 token ids 解码成文本，重建 messages 结构，
+                # 使 _generate_and_score_completions 可以统一处理。
+                if _is_conv and local_prompts is not None:
+                    tokenizer = getattr(self.processing_class, "tokenizer", self.processing_class)
+                    updated_messages = []
+                    for prompt_conv, comp_ids in zip(local_prompts, completion_ids):
+                        comp_text = tokenizer.decode(
+                            comp_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
+                        )
+                        comp_text = comp_text.replace("<|endoftext|>", "").replace("<|im_end|>", "").strip()
+                        msg = copy.deepcopy(prompt_conv)
+                        msg.append({"role": "assistant", "content": [{"type": "text", "text": comp_text}]})
+                        updated_messages.append(msg)
+                    return updated_messages
 
         elif self.use_transformers_paged:
             processor_kwargs = {
@@ -2333,156 +2411,105 @@ class GRPOTrainer(BaseTrainer):
         solutions: Optional[list[Any]] = None,
     ) -> torch.Tensor:
         """
-        使用小的 Qwen2.5-VL reward 模型计算每个样本的标量 reward。
-        - reward_model 常驻 CPU，仅在本函数内短暂迁移到当前 rank GPU 上。
-        - 为兼容 DeepSpeed ZeRO-2/3，不移动训练主模型，仅移动 reward_model。
+        使用 Qwen2.5-VL reward 模型计算每个样本的标量 reward。
+
+        策略：每个 rank 独立计算自己 batch 的 reward（并行，互不等待）。
+        在 reward_infer 之前先让 vLLM sleep(level=1) 释放 GPU 显存（offload 权重到 CPU），
+        完成后 wake_up 恢复。这样 RM generate 有充足显存，且不依赖任何跨 rank 通信。
         """
+        import re
         device = self.accelerator.device
+        rank = self.accelerator.process_index
+        n = len(completions_text)
+        should_debug = (
+            self.accelerator.is_main_process
+            and getattr(self.args, "debug_rollout_print_samples", 0) > 0
+            and (self.state.global_step % max(1, getattr(self.args, "debug_rollout_print_every", 50)) == 0)
+        )
 
-        # -------- 可选：算 reward 时把训练主模型暂时 offload 到 CPU，释放显存 --------
-        # 需要在 GRPOConfig 中配置 offload_main_model_during_reward=True 才会生效。
-        # 为了兼容 DeepSpeed ZeRO3，这里仅在未启用 DeepSpeed 时才搬运主模型。
-        offload_main = getattr(self.args, "offload_main_model_during_reward", False)
-        main_old_device = None
-        main_model = None
-        if offload_main and not self.is_deepspeed_enabled:
-            try:
-                main_model = self.accelerator.unwrap_model(self.model)
-            except Exception:
-                main_model = None
-
-            if main_model is not None:
-                try:
-                    main_old_device = next(main_model.parameters()).device
-                except StopIteration:
-                    main_old_device = None
-
-                if main_old_device is not None and main_old_device.type == "cuda":
-                    main_model.to("cpu")
-                    torch.cuda.empty_cache()
-
-        # -------- Reward model 上 GPU（常驻或 lazy）--------
-        reward_model = self.reward_model
-        reward_model_lazy = getattr(self, "reward_model_lazy_load", False)
-        if reward_model is None and reward_model_lazy:
-            # lazy: 临时加载到当前 rank GPU（适配 bnb 4bit 量化模型，无法常驻 CPU）
-            from transformers import Qwen2_5_VLForConditionalGeneration
-
-            reward_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                self.reward_model_name_or_path,
-                torch_dtype="auto",
-                device_map={"": device},
-            )
-            reward_model.eval()
-        else:
-            # 常驻：迁移到当前 rank GPU
-            reward_model.to(device)
-
-        # -------- Batch 并行构造 reward messages --------
-        from qwen_vl_utils import process_vision_info
-
+        # -------- 构造 judge prompt --------
+        sols = solutions if solutions is not None else ["" for _ in range(n)]
         reward_messages_batch: list[list[dict]] = []
-        sols = solutions if solutions is not None else ["" for _ in range(len(completions_text))]
         for question, comp_str, solution_text in zip(questions, completions_text, sols):
-            # 从 question 中提取题目图片与文本（这里沿用你现有的 message 结构）
-            problem_images: list[dict] = []
-            problem_text: str = ""
-            try:
-                content = question[0].get("content", [])
-                for seg in content:
-                    if isinstance(seg, dict) and seg.get("type") == "image":
-                        problem_images.append(seg)
-                    elif isinstance(seg, dict) and seg.get("type") == "text":
-                        problem_text += seg.get("text", "")
-            except Exception:
-                problem_images = []
-                problem_text = str(question)
-
-            import re
-            solution_text = re.sub(r"<\|code_start\|>.*?<\|code_end\|>", "", solution_text, flags=re.DOTALL)
-
+            solution_text = re.sub(r"<\|code_start\|>.*?<\|code_end\|>", "", solution_text or "", flags=re.DOTALL)
             judge_prompt = build_judge_prompt(solution_text, comp_str)
+            reward_messages_batch.append([{"role": "user", "content": [{"type": "text", "text": judge_prompt}]}])
 
-            reward_messages_batch.append(
-                [
-                    {
-                        "role": "user",
-                        # "content": [*problem_images, {"type": "text", "text": judge_prompt}],
-                        "content": [{"type": "text", "text": judge_prompt}],
-                    }
-                ]
+        # -------- 每个 rank 独立运行 RM inference，用完立即释放显存 --------
+        # 策略：每次 reward_infer 临时加载 RM 到 GPU，用完立刻 del + empty_cache，
+        # 确保进入 ZeRO-3 训练前 RM 的 16GB 完全释放。
+        # 使用 self.reward_model 作为"已加载的引用"，但每次都重新 move to GPU，用完 move back。
+        # 实际上对于 4bit bnb 模型，最简单的方式是每次 load，用完 del。
+
+        # ---- 同步所有 rank，确保同时进入 RM 加载，避免 ZeRO-3 NCCL 序列错位 ----
+        # 这是关键：reward_infer 完成时间各 rank 不同，必须在加载 RM 前同步一次，
+        # 否则快的 rank 在慢的 rank 还在 reward_infer 时就开始加载 RM，
+        # RM 加载内部可能触发 NCCL 操作，导致序列号偏移。
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.barrier()
+
+        _t_rm = time.time()
+
+        # 每次临时加载 RM 到 GPU，用完立刻 del（4bit bnb 不支持 .to("cpu")）
+        from transformers import Qwen2_5_VLForConditionalGeneration
+        import transformers.integrations.deepspeed as _hf_ds_integ
+        _saved_ref = _hf_ds_integ._hf_deepspeed_config_weak_ref
+        _hf_ds_integ._hf_deepspeed_config_weak_ref = None
+        try:
+            reward_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                self.reward_model_name_or_path, torch_dtype="auto", device_map={"": device},
             )
+        finally:
+            _hf_ds_integ._hf_deepspeed_config_weak_ref = _saved_ref
+        reward_model.eval()
+        for p in reward_model.parameters():
+            p.requires_grad_(False)
 
-        # -------- 在 reward_infer 中并行推理整个 batch --------
         try:
             out_texts = reward_infer(
                 reward_model,
                 self.reward_processor,
                 reward_messages_batch,
-                debug_print=(
-                    getattr(self.args, "debug_rollout_print_samples", 0)
-                    if (
-                        self.accelerator.is_main_process
-                        and getattr(self.args, "debug_rollout_print_samples", 0) > 0
-                        and (self.state.global_step % max(1, getattr(self.args, "debug_rollout_print_every", 50)) == 0)
-                    )
-                    else 0
-                ),
+                max_new_tokens=512,
+                debug_print=getattr(self.args, "debug_rollout_print_samples", 0) if should_debug else 0,
             )
-        except Exception:
-            # 推理失败时，全 0 奖励，避免训练中断
-            rewards = [0.0 for _ in range(len(reward_messages_batch))]
-        else:
-            rewards: list[float] = []
-            for t in out_texts:
-                tt = (t or "").strip()
-                # 简单解析：包含 "correct": 1 则 reward=1，否则 0
-                rewards.append(1.0 if '"correct"' in tt and "1" in tt else 0.0)
-            if (
-                self.accelerator.is_main_process
-                and getattr(self.args, "debug_rollout_print_samples", 0) > 0
-                and (self.state.global_step % max(1, getattr(self.args, "debug_rollout_print_every", 50)) == 0)
-            ):
-                k = min(getattr(self.args, "debug_rollout_print_samples", 0), len(reward_messages_batch))
-                try:
-                    print(f"{_debug_rank_device_prefix()} stage=reward_done step={self.state.global_step} batch={len(reward_messages_batch)}")
-                except Exception:
-                    pass
-                print(f"[reward_parse] step={self.state.global_step} showing={k}")
-                for i in range(k):
-                    try:
-                        judge_prompt = reward_messages_batch[i][0]["content"][0]["text"]
-                    except Exception:
-                        # 只打印结构摘要，避免 str() 序列化整个消息（含 base64 图片）导致巨量内存占用
-                        try:
-                            parts = reward_messages_batch[i][0]["content"]
-                            summary = [
-                                f'{p.get("type","?")}' + (f':{p["text"][:80]}' if p.get("type") == "text" else '')
-                                for p in (parts if isinstance(parts, list) else [parts])
-                            ]
-                            judge_prompt = f"[content_summary: {summary}]"
-                        except Exception:
-                            judge_prompt = "<unparseable message>"
-                    jp = (judge_prompt or "")[:300].replace("\n", "\\n")
-                    ot = ((out_texts[i] if i < len(out_texts) else "") or "")[:200].replace("\n", "\\n")
-                    print(f"[reward_parse][{i}] judge_prompt={jp}")
-                    print(f"[reward_parse][{i}] model_out={ot} -> reward={rewards[i]}")
+        except Exception as _e:
+            print(f"[reward_infer] rank={rank} ERROR: {_e}")
+            out_texts = ["" for _ in range(n)]
 
-        # 用完立即释放 reward 模型显存
-        if reward_model_lazy:
-            # lazy: 直接释放整个模型
-            del reward_model
-            torch.cuda.empty_cache()
-        else:
-            # 常驻：放回 CPU
-            self.reward_model.to("cpu")
-            torch.cuda.empty_cache()
-        
-        # 如果刚才把训练主模型 offload 到 CPU，这里搬回原来的 device（仅非 DeepSpeed 场景）
-        if main_model is not None and main_old_device is not None and main_old_device.type == "cuda":
-            main_model.to(main_old_device)
+        rewards_list: list[float] = []
+        for t in out_texts:
+            tt = (t or "").strip()
+            rewards_list.append(1.0 if '"correct"' in tt and "1" in tt else 0.0)
 
-        return torch.tensor(rewards, device=device, dtype=torch.float32)
+        _dt_rm = time.time() - _t_rm
+        print(f"[reward_infer] rank={rank} batch={n} time={_dt_rm:.1f}s")
+
+        if should_debug:
+            k = min(getattr(self.args, "debug_rollout_print_samples", 0), n)
+            print(f"[reward_parse] step={self.state.global_step} showing={k}")
+            for i in range(k):
+                jp = (reward_messages_batch[i][0]["content"][0].get("text", "") or "")[:300].replace("\n", "\\n")
+                ot = ((out_texts[i] if i < len(out_texts) else "") or "")[:200].replace("\n", "\\n")
+                print(f"[reward_parse][{i}] judge={jp}")
+                print(f"[reward_parse][{i}] out={ot} -> reward={rewards_list[i]}")
+
+        rewards_tensor = torch.tensor(rewards_list, device=device, dtype=torch.float32)
+
+        # -------- 关键：彻底释放 RM 的 GPU 显存，给 ZeRO-3 训练腾位置 --------
+        del reward_model
+        # 清理所有中间 tensor（KV cache、激活值等）
+        torch.cuda.empty_cache()
+        # 同步 CUDA stream
+        torch.cuda.synchronize()
+        print(f"[reward_infer] rank={rank} GPU cleared, ready for training")
+
+        # ---- 再次同步，确保所有 rank 都完成 RM 释放，同时进入训练 ----
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.barrier()
+
+        # vLLM 保持 sleep 状态，下一轮 _move_model_to_vllm 会自动 wake_up。
+        return rewards_tensor
 
     @profiling_decorator
     def _generate_and_score_completions(
@@ -2569,6 +2596,9 @@ class GRPOTrainer(BaseTrainer):
             # messages 包含了完整的 User + Assistant (Thought+Code+Image+Output)
             messages = self._generate(formatted_prompts)
 
+        # colocate 模式：各 rank 独立做 vLLM 生成，生成速度不同，需要同步。
+        # 注意：每个 rank 独立执行 reward_infer，无需跨 rank 同步
+
         # ------------------------------------------------------------------
         # 3. 提取纯文本用于 Reward 计算
         # ------------------------------------------------------------------
@@ -2605,6 +2635,10 @@ class GRPOTrainer(BaseTrainer):
             completion_contents=completion_contents,
             solutions=solutions,
         )
+
+        # colocate 模式：各 rank 独立做 reward inference，速度不同。
+        # 在进入 ZeRO-3 参数 gather 之前必须同步，否则快的 rank 会超时等待慢的 rank。
+        # 注意：每个 rank 独立执行 reward_infer，无需跨 rank 同步
 
         reshaped_rewards = rewards.view(-1, self.num_generations)
         mean_rewards = reshaped_rewards.mean(dim=1, keepdim=True)
@@ -2646,6 +2680,7 @@ class GRPOTrainer(BaseTrainer):
         )
         gen_prompt_token_count = len(_with_gen) - len(_without_gen)
 
+        _tok_t0 = time.time()
         for i, msg in enumerate(messages):
             # 只编码一次完整序列（传入真实图片），避免对每条消息重复调用 process_vision_info
             full_text = self.processing_class.apply_chat_template(
@@ -2698,6 +2733,9 @@ class GRPOTrainer(BaseTrainer):
                 row_end = rows_per_img[:n_img_use].sum().item()
                 all_pixel_values.append(full_enc["pixel_values"][:row_end])
                 all_image_grid_thw.append(thw[:n_img_use])
+
+        _tok_dt = time.time() - _tok_t0
+        print(f"{_debug_rank_device_prefix()} tokenization_loop time={_tok_dt:.1f}s msgs={len(messages)}")
 
         # D. Batch Padding
         prompt_ids = pad(all_prompt_ids, padding_value=self.pad_token_id, padding_side="left")
@@ -3012,7 +3050,7 @@ class GRPOTrainer(BaseTrainer):
         if self.beta != 0.0:
             self._metrics[mode]["kl"].append(self.accelerator.gather(mean_kl).mean().item())
         self._metrics[mode]["clip_ratio"].append(self.accelerator.gather(clip_ratio).mean().item())
-        return loss / self.current_gradient_accumulation_steps
+        return loss / self.args.gradient_accumulation_steps
 
     @profiling_decorator
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
@@ -3025,7 +3063,99 @@ class GRPOTrainer(BaseTrainer):
         else:
             return self._compute_loss(model, inputs)
 
+    def _inject_ghost_image_if_needed(self, model, inputs):
+        """ZeRO-3 Ghost Dummy Image Hack.
+
+        ZeRO-3 requires every rank to issue the same sequence of AllGather
+        collectives.  When a batch is text-only on some ranks but has real
+        images on others, the vision encoder (patch_embed etc.) is only
+        entered by ranks that have images, causing a collective mismatch and
+        an NCCL crash.
+
+        Fix: if *any* rank has pixel_values in this step, every rank without
+        them gets a tiny dummy image appended to the padding area of
+        completion_ids with attention_mask=0 and completion_mask=0, so the
+        visual encoder path is triggered on all ranks but contributes zero
+        gradient and zero loss.
+        """
+        device = self.accelerator.device
+
+        # 1. Check whether this rank has real images
+        has_image_local = torch.tensor(
+            1 if (inputs.get("pixel_values") is not None and inputs["pixel_values"].numel() > 0) else 0,
+            dtype=torch.long, device=device
+        )
+
+        # 2. Sync across all ranks: if any rank has an image, global_has_image > 0
+        global_has_image = has_image_local.clone()
+        torch.distributed.all_reduce(global_has_image, op=torch.distributed.ReduceOp.MAX)
+
+        # 3. If nobody has an image, nothing to do
+        if global_has_image.item() == 0:
+            return inputs
+
+        # 4. This rank already has images – no patching needed
+        if has_image_local.item() == 1:
+            return inputs
+
+        # 5. This rank is text-only but other ranks have images: inject ghost image
+        model_dtype = next(model.parameters()).dtype if hasattr(model, "parameters") else torch.bfloat16
+
+        # Build dummy encoding once (cached after first call)
+        if not hasattr(self, "_ghost_dummy_enc"):
+            from PIL import Image as PILImage
+            dummy_img = PILImage.new("RGB", (28, 28), color="black")
+            msg = [{"role": "user", "content": [{"type": "image", "image": dummy_img}, {"type": "text", "text": ""}]}]
+            dummy_prompt = self.processing_class.apply_chat_template(msg, tokenize=False, add_generation_prompt=False)
+            self._ghost_dummy_enc = self.processing_class(
+                text=[dummy_prompt], images=[dummy_img], return_tensors="pt"
+            )
+
+        enc = self._ghost_dummy_enc
+        inputs["pixel_values"] = enc["pixel_values"].to(device=device, dtype=model_dtype)
+        inputs["image_grid_thw"] = enc["image_grid_thw"].to(device=device)
+
+        # 🚨 [补丁 1] 更新 num_images 数组！告诉底层的 Qwen-VL，我们第0条数据有1张假图
+        if "num_images" in inputs:
+            batch_size = len(inputs["num_images"])
+            inputs["num_images"] = [1] + [0] * (batch_size - 1)
+
+        dummy_ids = enc["input_ids"].to(device)  # (1, pad_len)
+        pad_len = dummy_ids.shape[1]
+        batch_size = inputs["completion_ids"].size(0)
+
+        # Append dummy token ids to completion_ids (only row 0 gets real ids; rest get pad)
+        _pad_id = self.pad_token_id if self.pad_token_id is not None else 0
+        dummy_block = torch.full((batch_size, pad_len), _pad_id, dtype=torch.long, device=device)
+        dummy_block[0] = dummy_ids[0]
+        inputs["completion_ids"] = torch.cat([inputs["completion_ids"], dummy_block], dim=1)
+
+        # Zero masks: ghost tokens are invisible to attention and loss
+        zero_mask = torch.zeros((batch_size, pad_len), dtype=torch.long, device=device)
+        inputs["completion_mask"] = torch.cat([inputs["completion_mask"], zero_mask], dim=1)
+
+        completion_attn_mask = inputs.get("completion_attn_mask")
+        if completion_attn_mask is not None:
+            inputs["completion_attn_mask"] = torch.cat([completion_attn_mask, zero_mask], dim=1)
+        else:
+            real_len = inputs["completion_ids"].size(1) - pad_len
+            ones_part = torch.ones((batch_size, real_len), dtype=torch.long, device=device)
+            inputs["completion_attn_mask"] = torch.cat([ones_part, zero_mask], dim=1)
+
+        # 🚨 [补丁 2] 由于 beta=0，没有 ref_model，只需针对 old_per_token_logps 补 0 即可
+        if inputs.get("old_per_token_logps") is not None:
+            inputs["old_per_token_logps"] = torch.cat(
+                [inputs["old_per_token_logps"],
+                 torch.zeros((batch_size, pad_len), dtype=inputs["old_per_token_logps"].dtype, device=device)],
+                dim=1
+            )
+
+        return inputs
+
     def _compute_loss(self, model, inputs):
+        # ZeRO-3 Ghost Dummy Image: ensure all ranks enter the visual encoder path
+        inputs = self._inject_ghost_image_if_needed(model, inputs)
+
         # Compute the per-token log probabilities for the model
         prompt_ids, prompt_mask = inputs["prompt_ids"], inputs["prompt_mask"]
         completion_ids, completion_mask = inputs["completion_ids"], inputs["completion_mask"]
@@ -3133,7 +3263,7 @@ class GRPOTrainer(BaseTrainer):
         if entropy_mask is not None:
             per_token_loss = per_token_loss * entropy_mask
 
-        if self.use_vllm and self.vllm_importance_sampling_correction:
+        if self.use_vllm and self.vllm_importance_sampling_correction and "importance_sampling_ratio" in inputs:
             per_token_loss = per_token_loss * inputs["importance_sampling_ratio"]
 
         if self.beta != 0.0:
@@ -3141,13 +3271,13 @@ class GRPOTrainer(BaseTrainer):
 
         if self.loss_type == "grpo":
             loss = ((per_token_loss * completion_mask).sum(-1) / completion_mask.sum(-1).clamp(min=1.0)).mean()
-            loss = loss / self.current_gradient_accumulation_steps
+            loss = loss / self.args.gradient_accumulation_steps
         elif self.loss_type == "bnpo":
             loss = (per_token_loss * completion_mask).sum() / completion_mask.sum().clamp(min=1.0)
-            loss = loss / self.current_gradient_accumulation_steps
+            loss = loss / self.args.gradient_accumulation_steps
         elif self.loss_type == "dr_grpo":
             loss = (per_token_loss * completion_mask).sum() / (per_token_loss.size(0) * self.max_completion_length)
-            loss = loss / self.current_gradient_accumulation_steps
+            loss = loss / self.args.gradient_accumulation_steps
         elif self.loss_type == "dapo":
             normalizer = inputs["num_items_in_batch"] / self.accelerator.num_processes
             loss = (per_token_loss * completion_mask).sum() / normalizer

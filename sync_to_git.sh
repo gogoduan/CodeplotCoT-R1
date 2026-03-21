@@ -12,10 +12,10 @@ BRANCH_NAME="main"
 # 代理配置
 #========================================
 setup_proxy() {
-    export HTTP_PROXY=http://127.0.0.1:12689
-    export http_proxy=http://127.0.0.1:12689
-    export HTTPS_PROXY=http://127.0.0.1:12689
-    export https_proxy=http://127.0.0.1:12689
+    export HTTP_PROXY=http://127.0.0.1:16375
+    export http_proxy=http://127.0.0.1:16375
+    export HTTPS_PROXY=http://127.0.0.1:16375
+    export https_proxy=http://127.0.0.1:16375
     echo "[INFO] 已设置代理: $HTTP_PROXY"
 }
 
@@ -70,6 +70,7 @@ update_gitignore() {
 *.onnx
 *.npy
 *.npz
+*.log
 nohup.out
 
 # 数据和模型目录
