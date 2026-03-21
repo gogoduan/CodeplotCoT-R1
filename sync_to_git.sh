@@ -5,7 +5,7 @@ set -e
 # 配置区 - 请修改为你自己的 GitHub 仓库地址
 #========================================
 MY_REMOTE_NAME="my"
-MY_REMOTE_URL="git@github.com:gogoduan/CodeplotCoT-R1.git"
+MY_REMOTE_URL="git@github.com/gogoduan/CodeplotCoT-R1.git"
 BRANCH_NAME="main"
 
 #========================================
@@ -71,6 +71,7 @@ update_gitignore() {
 *.npy
 *.npz
 *.log
+sync_to_git.sh
 nohup.out
 
 # 数据和模型目录
